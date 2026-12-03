@@ -1,18 +1,18 @@
 # Mapa atual do projeto e lacunas do fluxo
 
-Revisao estatica do codigo presente no repositorio em 01/10/2026. Este documento descreve o estado encontrado; nao significa que os fluxos foram executados em ambiente.
+Revisao do codigo presente no repositorio em 12/11/2026. As alteracoes de estoque/status foram feitas nesta revisao, mas os fluxos ainda precisam de validacao automatizada e manual.
 
 ## Andamento da primeira etapa
 
-Na primeira etapa do plano foram aplicadas estas correcoes: senha BCrypt para novas contas com migracao de senha legada no proximo login; senha removida do objeto guardado na sessao e rotacao do id de sessao ao autenticar; protecao CSRF ativa em formularios e chamadas de escrita; logout por POST; checkout restrito a cliente autenticado; alteracao/remocao de item limitada ao carrinho da sessao; consulta de pedido limitada ao dono ou administrador; codigo de pedido UUID; pedidos ficam `AGUARDANDO_PAGAMENTO` e nao baixam estoque sem pagamento confirmado; interpolacoes de dados do pedido no historico/confirmacao escapadas; removida a senha padrao do administrador da aplicacao. A credencial local do SQL Server foi mantida no Compose para nao interromper a conexao existente pelo Beekeeper.
+Ja existiam estas correcoes: senha BCrypt para novas contas com migracao de senha legada no proximo login; senha removida do objeto guardado na sessao e rotacao do id de sessao ao autenticar; protecao CSRF em formularios e chamadas de escrita; logout por POST; checkout restrito a cliente autenticado; carrinho limitado a sessao/usuario; consulta do pedido limitada ao dono ou administrador; codigo de pedido UUID e interpolacoes do pedido escapadas. Nesta revisao, o checkout passou a reservar/baixar estoque atomicamente ao criar o pedido e a cancelar pedidos com reposicao de estoque. A credencial local do SQL Server foi mantida no Compose para nao interromper a conexao existente pelo Beekeeper.
 
-Permanecem em aberto a integracao real de pagamento, a confirmacao segura por webhook, a reserva atomica de estoque/idempotencia e uma validacao completa dos campos do checkout. Por isso, ainda nao considerar apto para operacao comercial.
+Permanecem em aberto a integracao real de pagamento, confirmacao segura por webhook, idempotencia de pedidos e validacao completa dos campos do checkout. O fluxo nao esta pronto para operacao comercial.
 
 ## Resumo
 
 O repositorio ja tem uma loja web funcional em estrutura: catalogo, detalhes de produto, carrinho de visitante/cliente, cadastro e login por sessao, checkout que grava pedido, historico do cliente e uma area administrativa inicial. O checklist e a analise tecnica antigos descrevem uma versao anterior e devem ser lidos como historico, nao como retrato atual.
 
-O fluxo ainda nao e comercialmente completo. A autenticacao manual complementa as regras permissivas do Spring Security; as operacoes de escrita agora usam CSRF, mas as rotas continuam dependentes de verificacoes proprias. Nao existe integracao de pagamento; pedidos ficam pendentes e o estoque nao e baixado ate que exista confirmacao real. O endpoint de rastreio e o historico exigem sessao de cliente dono do pedido ou administrador.
+O fluxo ainda nao e comercialmente completo. A autenticacao manual complementa as regras permissivas do Spring Security; as operacoes de escrita usam CSRF, mas as rotas continuam dependentes de verificacoes proprias. Nao existe integracao de pagamento: marcar como `PAGO` e uma acao administrativa demonstrativa, nao uma confirmacao financeira real. O estoque e descontado no checkout como reserva, permanece comprometido enquanto o pedido aguarda pagamento e e devolvido uma unica vez se cancelado antes do envio. Falta prazo de expiracao para reservas pendentes. O endpoint de rastreio e o historico exigem sessao de cliente dono do pedido ou administrador.
 
 ## Mapa da aplicacao
 
@@ -24,8 +24,8 @@ Tecnologia: Java 17, Spring Boot 4.0.3, Spring MVC, Thymeleaf, Spring Data JPA, 
 | Produto | `GET /produto/{id}` ou `/produtos/{id}`, `GET /api/produtos/{id}` | Pagina de detalhe e API de produto. |
 | Carrinho | `/carrinho`, `/api/carrinho` e endpoints adicionar/alterar/remover/limpar | Carrinho persistido por chave de sessao para visitante ou associado ao usuario autenticado; frete fixo de R$ 12,90 abaixo de R$ 150 e gratuito acima. |
 | Conta | `/cadastro`, `/login`, `/logout`, `/perfil` | Cadastro de cliente, login por email ou CPF, sessao manual, fusao do carrinho visitante ao entrar e listagem de pedidos no perfil. Perfil e somente leitura. |
-| Checkout/pedidos | `/pagamento`, `POST /api/checkout/finalizar`, `GET /api/checkout/meus-pedidos`, `GET /api/checkout/pedido/{codigo}` | Valida campos basicos e estoque, grava pedido e itens, baixa estoque e limpa o carrinho. Ha estados de pedido modelados, mas nao ha integracao de pagamento ou entrega. |
-| Admin | `/admin/login`, `/admin/dashboard`, `/admin/produtos`, `/api/admin/produtos` | Login de admin pela mesma tabela de usuarios, dashboard com contagens e faturamento, cadastro de produto e importacao CSV. Nao ha edicao/exclusao de produto nem operacao de pedidos exposta na interface/API atual. |
+| Checkout/pedidos | `/pagamento`, `POST /api/checkout/finalizar`, `GET /api/checkout/meus-pedidos`, `GET /api/checkout/pedido/{codigo}` | Valida estoque com bloqueio pessimista por produto, cria snapshot do pedido, desconta/reserva estoque e limpa carrinho na mesma transacao. |
+| Admin | `/admin/login`, `/admin/dashboard`, `/admin/produtos`, `/api/admin/produtos`, `/admin/pedidos` | Login de admin, dashboard, cadastro/importacao de produtos e atualizacao de status de pedidos com transicoes permitidas; cancelar pedido anterior ao envio repoe estoque. Falta auditoria e registro de estorno/reembolso financeiro. |
 | Dados e inicializacao | `domain`, `model`, `repository`, `config` | Entidades de produto, categoria, marca, usuario, carrinho, pedido e item; carga de catalogo de exemplo; inicializador de schema manual e Hibernate `ddl-auto=update`. |
 
 ### Rotas principais por papel
@@ -41,14 +41,14 @@ Tecnologia: Java 17, Spring Boot 4.0.3, Spring MVC, Thymeleaf, Spring Data JPA, 
 - **Senha sem hash:** corrigido para novas contas; senhas legadas sao convertidas no login bem-sucedido. Ainda e necessario validar migracao de contas existentes.
 - **Autorizacao insuficiente:** checkout, historico, rastreio e operacoes de carrinho agora fazem verificacoes de sessao/propriedade e CSRF esta ativo. `SecurityConfig` ainda permite as rotas no filtro central, logo a politica de acesso precisa ser consolidada e revisada.
 - **Carrinho com acesso por ID:** corrigido; consulta de atualizacao/remocao inclui dono ou chave de sessao.
-- **Pagamento simulado como confirmado:** corrigido para manter `AGUARDANDO_PAGAMENTO` e nao baixar estoque. A integracao e confirmacao via webhook continuam pendentes.
+- **Pagamento simulado como confirmado:** o pedido permanece `AGUARDANDO_PAGAMENTO`; o estoque fica reservado no checkout e a integracao/confimacao via webhook continuam pendentes.
 - **Exposicao de dados e XSS no cliente:** acesso ao pedido restringido e campos do historico/confirmacao escapados. Revisar restantes usos de `innerHTML` e dados de erro.
-- **Pedido sem idempotencia e concorrencia de estoque:** codigo agora usa UUID, mas idempotencia e atualizacao/reserva atomica de estoque ainda faltam.
+- **Pedido sem idempotencia:** bloqueio pessimista protege contra duas compras concorrentes do mesmo saldo, mas o endpoint ainda nao aceita chave de idempotencia; repeticao de requisicao pode gerar dois pedidos.
 
 ### P1 — fechar o fluxo operacional
 
 - Permitir editar endereco/dados do cliente e salvar enderecos; hoje perfil apenas exibe cadastro e checkout pede endereco toda vez.
-- Criar telas e endpoints administrativos para listar pedido, alterar status, cancelar e tratar reembolso/estorno de estoque. Existe metodo de servico de status, mas nao esta ligado a rota/admin.
+- A tela administrativa de pedidos e atualizacao/cancelamento com reposicao de estoque foram implementados; faltam auditoria da acao, prazo de expiracao de reserva e comprovacao de reembolso quando pagamento real existir.
 - Completar CRUD de produtos e gestao de estoque; hoje ha criacao/importacao CSV, sem atualizar ou remover produto.
 - Definir politica real de frete, desconto, CEP/area atendida e regras para produtos indisponiveis. Valores atuais sao fixos no carrinho.
 - Validar dados no servidor (formato de email/CPF/CEP/UF, limites de quantidade/preco, campos obrigatorios) com DTOs e mensagens consistentes. Validacao de checkout atual e apenas parcial.

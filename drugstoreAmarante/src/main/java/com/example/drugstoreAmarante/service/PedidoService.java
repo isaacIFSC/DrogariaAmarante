@@ -24,6 +24,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 @Service
@@ -64,10 +66,25 @@ public class PedidoService {
 
         CarrinhoResumoResponse resumo = carrinhoService.obterResumo(session);
 
-        // Validar estoque de cada produto
+        // Carrega e bloqueia os produtos em ordem estável para evitar venda concorrente
+        // acima do saldo e reduzir a chance de deadlock entre pedidos simultâneos.
+        Map<Long, Produto> produtosBloqueados = new TreeMap<>();
+        Map<Long, Integer> quantidadesSolicitadas = new TreeMap<>();
         for (CarrinhoItem item : itensCarrinho) {
-            Produto produto = item.getProduto();
-            if (produto.getEstoque() < item.getQuantidade()) {
+            Long produtoId = item.getProduto().getId();
+            quantidadesSolicitadas.merge(produtoId, item.getQuantidade(), Integer::sum);
+        }
+        for (Long produtoId : quantidadesSolicitadas.keySet()) {
+            Produto produto = produtoRepository.findByIdForUpdate(produtoId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "Um produto do carrinho não está mais disponível."));
+            produtosBloqueados.put(produtoId, produto);
+            if (!produto.isAtivo()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "O produto " + produto.getNome() + " não está mais disponível.");
+            }
+        }
+        for (Map.Entry<Long, Integer> demanda : quantidadesSolicitadas.entrySet()) {
+            Produto produto = produtosBloqueados.get(demanda.getKey());
+            if (produto.getEstoque() < demanda.getValue()) {
                 throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Estoque insuficiente para o produto: " + produto.getNome() + ". Restam apenas " + produto.getEstoque() + " unidades."
@@ -95,11 +112,14 @@ public class PedidoService {
         pedido.setDesconto(resumo.desconto());
         pedido.setTotal(resumo.total());
 
-        // Snapshot dos itens; a baixa do estoque aguarda a confirmacao de pagamento.
+        // Cria o snapshot do pedido e reserva as unidades imediatamente. Como não há
+        // integração de pagamento, esta regra evita que pedidos pendentes vendam o mesmo saldo.
+        quantidadesSolicitadas.forEach((produtoId, quantidade) -> {
+            Produto produto = produtosBloqueados.get(produtoId);
+            produto.setEstoque(produto.getEstoque() - quantidade);
+        });
         for (CarrinhoItem itemCarrinho : itensCarrinho) {
-            Produto produto = itemCarrinho.getProduto();
-            
-            produto = produtoRepository.findById(produto.getId()).orElse(produto);
+            Produto produto = produtosBloqueados.get(itemCarrinho.getProduto().getId());
 
             ItemPedido itemPedido = new ItemPedido(
                 produto,
@@ -152,8 +172,42 @@ public class PedidoService {
 
     @Transactional
     public PedidoResponse atualizarStatusAdmin(Long pedidoId, StatusPedido novoStatus) {
+        if (novoStatus == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Informe o novo status do pedido.");
+        }
         Pedido pedido = pedidoRepository.findById(pedidoId)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Pedido não encontrado."));
+        StatusPedido atual = pedido.getStatus();
+        if (atual == novoStatus) return toPedidoResponse(pedido);
+
+        boolean cancelamentoPermitido = novoStatus == StatusPedido.CANCELADO
+            && (atual == StatusPedido.AGUARDANDO_PAGAMENTO || atual == StatusPedido.PAGO);
+        boolean avancar = switch (atual) {
+            case AGUARDANDO_PAGAMENTO -> novoStatus == StatusPedido.PAGO;
+            case PAGO -> novoStatus == StatusPedido.EM_SEPARACAO;
+            case EM_SEPARACAO -> novoStatus == StatusPedido.ENVIADO;
+            case ENVIADO -> novoStatus == StatusPedido.ENTREGUE;
+            default -> false;
+        };
+        if (!cancelamentoPermitido && !avancar) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Transição inválida: " + atual.getDescricao() + " para " + novoStatus.getDescricao() + ".");
+        }
+
+        if (cancelamentoPermitido) {
+            // Bloqueia em ordem estável e restaura o saldo uma única vez ao cancelar.
+            Map<Long, Produto> produtos = new TreeMap<>();
+            pedido.getItens().stream()
+                .filter(item -> item.getProduto() != null)
+                .forEach(item -> produtos.computeIfAbsent(item.getProduto().getId(), id -> produtoRepository.findByIdForUpdate(id)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT, "Produto do pedido não encontrado para estorno do estoque."))));
+            pedido.getItens().forEach(item -> {
+                if (item.getProduto() != null) {
+                    Produto produto = produtos.get(item.getProduto().getId());
+                    produto.setEstoque(produto.getEstoque() + item.getQuantidade());
+                }
+            });
+        }
         pedido.setStatus(novoStatus);
         return toPedidoResponse(pedidoRepository.save(pedido));
     }
