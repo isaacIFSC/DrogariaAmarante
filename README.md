@@ -38,6 +38,6 @@ O checkout registra pedidos como aguardando pagamento; a cobrança não está in
 
 ## Manual e apresentação
 
-- [Manual do usuário](docs/manual_atualizado/Documento_DrogariaAmarante_atualizado.docx)
+- [Manual do usuário](Manual_do_usuario.pdf)
 - [Apresentação HTML](apresentacao_final.html)
 - Os vídeos da apresentação ficam em `videos/`. Para baixá-los após clonar o repositório, instale Git LFS e execute `git lfs pull`.
